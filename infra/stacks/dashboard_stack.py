@@ -12,10 +12,12 @@ from aws_cdk import (
     Stack,
 )
 from aws_cdk import aws_apigatewayv2 as apigw
+from aws_cdk import aws_apigatewayv2_authorizers as authorizers
 from aws_cdk import aws_apigatewayv2_integrations as integrations
 from aws_cdk import aws_budgets as budgets
 from aws_cdk import aws_cloudfront as cf
 from aws_cdk import aws_cloudfront_origins as origins
+from aws_cdk import aws_cognito as cognito
 from aws_cdk import aws_dynamodb as ddb
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
@@ -75,6 +77,17 @@ class DashboardStack(Stack):
         usage = ddb.TableV2(
             self, "Usage",
             partition_key=ddb.Attribute(name="pk", type=ddb.AttributeType.STRING),
+            billing=ddb.Billing.on_demand(),
+            time_to_live_attribute="expiresAt",
+            removal_policy=RemovalPolicy.DESTROY,
+        )
+
+        # 계정별 읽음·북마크·메모. PK=Cognito 사용자 ID(sub), SK="read#기사id" | "bm#기사id"
+        # 읽음 표시는 TTL로 자동 삭제(기사 보관 기간과 같게), 북마크는 지울 때까지 남는다.
+        user_state = ddb.TableV2(
+            self, "UserState",
+            partition_key=ddb.Attribute(name="userId", type=ddb.AttributeType.STRING),
+            sort_key=ddb.Attribute(name="sk", type=ddb.AttributeType.STRING),
             billing=ddb.Billing.on_demand(),
             time_to_live_attribute="expiresAt",
             removal_policy=RemovalPolicy.DESTROY,
@@ -228,12 +241,111 @@ class DashboardStack(Stack):
         )
         chat_url = f"{api.api_endpoint}/chat"
 
+        # ── 계정: Cognito 로그인 → 읽음·북마크 동기화 API ─────────
+        # 이메일 로그인. 로그인 화면은 Cognito 관리형 로그인(한국어)을 쓰고, 프론트는 PKCE로 토큰만 받는다.
+        # Essentials 요금제: 월 활성 사용자 1만 명까지 무료.
+        user_pool = cognito.UserPool(
+            self, "Users",
+            feature_plan=cognito.FeaturePlan.ESSENTIALS,
+            self_sign_up_enabled=bool(ctx("allowSignUp") if ctx("allowSignUp") is not None else True),
+            sign_in_aliases=cognito.SignInAliases(email=True),
+            auto_verify=cognito.AutoVerifiedAttrs(email=True),
+            standard_attributes=cognito.StandardAttributes(email=cognito.StandardAttribute(required=True, mutable=True)),
+            password_policy=cognito.PasswordPolicy(min_length=8, require_symbols=False),
+            account_recovery=cognito.AccountRecovery.EMAIL_ONLY,
+            removal_policy=RemovalPolicy.DESTROY,  # 실습용: cdk destroy 시 계정도 함께 삭제
+        )
+        # 로그인 도메인 접두사는 지역 안에서 겹치면 안 된다 → 스택 ID(UUID) 끝자리로 만든다 (계정 ID 노출 없음)
+        stack_uuid = Fn.select(2, Fn.split("/", self.stack_id))
+        domain_prefix = ctx("authDomainPrefix") or Fn.join("-", ["ai-news", Fn.select(4, Fn.split("-", stack_uuid))])
+        auth_domain = user_pool.add_domain(
+            "LoginDomain",
+            cognito_domain=cognito.CognitoDomainOptions(domain_prefix=domain_prefix),
+            managed_login_version=cognito.ManagedLoginVersion.NEWER_MANAGED_LOGIN,
+        )
+        web_client = user_pool.add_client(
+            "WebClient",
+            generate_secret=False,  # 브라우저용 공개 클라이언트 (PKCE)
+            o_auth=cognito.OAuthSettings(
+                flows=cognito.OAuthFlows(authorization_code_grant=True),
+                scopes=[cognito.OAuthScope.OPENID, cognito.OAuthScope.EMAIL],
+                callback_urls=[f"{site_origin}/"],
+                logout_urls=[f"{site_origin}/"],
+            ),
+            supported_identity_providers=[cognito.UserPoolClientIdentityProvider.COGNITO],
+            access_token_validity=Duration.hours(1),
+            id_token_validity=Duration.hours(1),
+            refresh_token_validity=Duration.days(30),
+            prevent_user_existence_errors=True,
+        )
+        # 관리형 로그인 화면은 스타일 설정이 있어야 뜬다 (Cognito 기본 스타일 사용)
+        cognito.CfnManagedLoginBranding(
+            self, "LoginBranding",
+            user_pool_id=user_pool.user_pool_id,
+            client_id=web_client.user_pool_client_id,
+            use_cognito_provided_values=True,
+        )
+
+        state_fn = lambda_.Function(
+            self, "UserStateFn",
+            description="로그인한 사용자의 읽음·북마크·메모 조회/저장",
+            runtime=lambda_.Runtime.PYTHON_3_13,
+            architecture=lambda_.Architecture.ARM_64,
+            handler="handler.handler",
+            code=lambda_.Code.from_asset(str(assets["userstate"])),
+            memory_size=256,
+            timeout=Duration.seconds(15),
+            log_group=log_group("UserState"),
+            environment={
+                "ALLOWED_ORIGINS": site_origin,
+                "USER_STATE_TABLE": user_state.table_name,
+                "READ_TTL_DAYS": str(ctx("articleTtlDays") or 180),
+            },
+        )
+        state_fn.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:Query", "dynamodb:BatchWriteItem"], resources=[user_state.table_arn],
+        ))
+
+        state_api = apigw.HttpApi(
+            self, "UserStateApi",
+            description="계정별 읽음·북마크 동기화 API (Cognito 토큰 필요)",
+            create_default_stage=False,
+            cors_preflight=apigw.CorsPreflightOptions(
+                allow_origins=[site_origin],
+                allow_methods=[apigw.CorsHttpMethod.GET, apigw.CorsHttpMethod.POST],
+                allow_headers=["content-type", "authorization"],
+                max_age=Duration.hours(1),
+            ),
+        )
+        apigw.HttpStage(
+            self, "UserStateApiStage",
+            http_api=state_api,
+            stage_name="$default",
+            auto_deploy=True,
+            throttle=apigw.ThrottleSettings(rate_limit=5, burst_limit=20),
+        )
+        state_api.add_routes(
+            path="/state",
+            methods=[apigw.HttpMethod.GET, apigw.HttpMethod.POST],
+            integration=integrations.HttpLambdaIntegration("UserStateIntegration", state_fn),
+            # 토큰 검증은 API Gateway가 한다 (서명·만료·발급 클라이언트). Lambda는 검증된 sub만 쓴다.
+            authorizer=authorizers.HttpUserPoolAuthorizer("UserAuthorizer", user_pool, user_pool_clients=[web_client]),
+        )
+        state_url = f"{state_api.api_endpoint}/state"
+
         # ── 프론트 배포 (+ 런타임 설정 config.json 주입) ────────
         s3deploy.BucketDeployment(
             self, "DeploySite",
             sources=[
                 s3deploy.Source.asset(str(frontend_dir), exclude=["data", "data/*", "config.json"]),
-                s3deploy.Source.json_data("config.json", {"chatApiUrl": chat_url}),
+                s3deploy.Source.json_data("config.json", {
+                    "chatApiUrl": chat_url,
+                    "stateApiUrl": state_url,
+                    "auth": {
+                        "domain": auth_domain.base_url(),
+                        "clientId": web_client.user_pool_client_id,
+                    },
+                }),
             ],
             destination_bucket=bucket,
             exclude=["data/*"],  # 수집 Lambda가 쓰는 스냅샷은 지우지 않는다
@@ -274,4 +386,5 @@ class DashboardStack(Stack):
         CfnOutput(self, "ChatApiUrl", value=chat_url)
         CfnOutput(self, "CollectorFunctionName", value=collector.function_name)
         CfnOutput(self, "SiteBucketName", value=bucket.bucket_name)
+        CfnOutput(self, "UserPoolId", value=user_pool.user_pool_id)
         CfnOutput(self, "SiteAuthStoreArn", value=auth_kvs.key_value_store_arn)

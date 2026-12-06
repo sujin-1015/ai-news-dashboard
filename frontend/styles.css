@@ -204,6 +204,24 @@ kbd {
 .search input:focus + .search-kbd, .search input:not(:placeholder-shown) + .search-kbd { opacity: 0; }
 .search-kbd { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); pointer-events: none; transition: opacity var(--t); }
 
+.head-actions { display: flex; align-items: center; gap: 4px; }
+.account-btn {
+  position: relative; display: inline-flex; align-items: center; gap: 6px; max-width: 180px;
+  height: var(--ctl-h); padding: 0 10px; border-radius: var(--r);
+  border: 1px solid var(--line-strong); background: none; color: var(--ink-2); font-size: 13px; font-weight: 500;
+  transition: background-color var(--t) var(--ease), color var(--t) var(--ease);
+}
+.account-btn[hidden] { display: none; }
+.account-btn:hover { background: var(--surface-2); color: var(--ink); }
+.account-btn svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; }
+.account-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.account-btn[data-state="out"] { border-color: transparent; background: var(--ink); color: var(--bg); }
+.account-btn[data-state="out"]:hover { opacity: .88; }
+/* 동기화 상태 점: 저장됨(초록) · 저장 중(회색 깜빡임) · 실패/만료(주황) */
+.sync-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--accent); }
+.account-btn[data-state="out"] .sync-dot { display: none; }
+.account-btn[data-state="loading"] .sync-dot, .account-btn[data-state="saving"] .sync-dot { background: var(--ink-4); }
+.account-btn[data-state="error"] .sync-dot, .account-btn[data-state="signed_out"] .sync-dot { background: #d9822b; }
 #themeBtn .i-sun { display: none; }
 [data-theme="dark"] #themeBtn .i-sun { display: block; }
 [data-theme="dark"] #themeBtn .i-moon { display: none; }
@@ -525,11 +543,11 @@ dialog menu { display: flex; justify-content: flex-end; gap: 8px; margin: 14px 0
   :root { --header-h: 108px; }
   .masthead-inner {
     height: auto; padding: 10px 16px 12px; row-gap: 10px;
-    grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "brand theme" "search search";
+    grid-template-columns: minmax(0, 1fr) auto; grid-template-areas: "brand actions" "search search";
   }
   .brand { grid-area: brand; }
   .search { grid-area: search; max-width: none; }
-  #themeBtn { grid-area: theme; }
+  .head-actions { grid-area: actions; }
   .search-kbd { display: none; }
 
   .shell { display: block; padding: 0 16px; }
@@ -553,6 +571,7 @@ dialog menu { display: flex; justify-content: flex-end; gap: 8px; margin: 14px 0
 
 @media (max-width: 520px) {
   .brand-meta { font-size: 11px; }
+  .account-btn { max-width: 120px; }
   .list-head { flex-direction: column-reverse; align-items: stretch; gap: 0; }
   .list-head-side { justify-content: space-between; padding: 10px 0 0; }
   .sidebar { grid-template-columns: 1fr; }

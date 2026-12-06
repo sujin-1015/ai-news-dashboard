@@ -9,6 +9,7 @@ AI 직무 준비 과정에서 "AWS 서비스를 직접 설계하고, 코드(IaC)
 - 요약은 **기사 본문 전체에서 핵심 문장 3개를 고르는 추출 요약**(TF-IDF TextRank + 제목·위치 가중치 + MMR, LLM 없음). 본문은 요약에만 쓰고 저장하지 않음
 - 여러 매체의 같은 기사는 **제목 유사도로 한 카드로 묶고**, 기사 제목에서 뽑은 **핵심 이슈 순위**를 표시
 - 우측 하단 **학습 도우미 챗봇**: 보고 있는 기사의 용어·배경을 Gemini(무료 티어)로 설명
+- **이메일 로그인(Cognito)**: 읽음·북마크·메모가 계정별로 저장되어 다른 기기에서도 이어서 볼 수 있음 (로그인 안 하면 브라우저에만 저장)
 
 ---
 
@@ -34,7 +35,12 @@ flowchart LR
   CHAT -- 일일 카운터 --> USAGE[(DynamoDB Usage)]
   CHAT --> GEM[Gemini API]
 
-  COL & CHAT --> CW[CloudWatch Logs<br/>14일 보존]
+  U -- 로그인 PKCE --> COG[Cognito<br/>관리형 로그인]
+  U -- GET/POST /state<br/>access 토큰 --> SAPI[HTTP API<br/>JWT 인증]
+  SAPI --> STATE[Lambda: user_state]
+  STATE --> USTATE[(DynamoDB UserState<br/>PK 사용자 · SK 기사)]
+
+  COL & CHAT & STATE --> CW[CloudWatch Logs<br/>14일 보존]
   BUD[AWS Budgets $1 / $5] -. 메일 .-> ME[나]
 ```
 
@@ -45,9 +51,10 @@ flowchart LR
 | **S3** | 정적 사이트 파일 + 최신 스냅샷 `data/articles.json` | 저장한 만큼만 과금. 퍼블릭 접근은 막고 CloudFront만 읽게 함 |
 | **CloudFront** | HTTPS 입구, 캐시, gzip/brotli 압축 | S3 웹사이트 호스팅은 HTTPS 불가. OAC로 버킷 비공개 유지. 상시 무료 월 1TB |
 | **EventBridge Scheduler** | 60분마다 수집 Lambda 실행 | 서버 없는 cron. 월 1,400만 회 무료 |
-| **Lambda** (collector, chat) | 수집·분류 / 챗봇 프록시 | 실행 시간만 과금 → 대기 비용 0. arm64로 x86 대비 약 20% 저렴 |
-| **DynamoDB** (on-demand) | 기사 누적 저장, 챗봇 일일 카운터 | 요청량이 작고 들쭉날쭉 → 프로비저닝보다 on-demand가 단순·저렴 |
+| **Lambda** (collector, chat, user_state) | 수집·분류 / 챗봇 프록시 / 계정별 읽음·북마크 저장 | 실행 시간만 과금 → 대기 비용 0. arm64로 x86 대비 약 20% 저렴 |
+| **DynamoDB** (on-demand) | 기사 누적 저장, 챗봇 일일 카운터, 계정별 읽음·북마크 | 요청량이 작고 들쭉날쭉 → 프로비저닝보다 on-demand가 단순·저렴 |
 | **API Gateway HTTP API** | 챗봇 엔드포인트 | 스테이지 스로틀과 CORS 기본 제공 (아래 트레이드오프 참고) |
+| **Cognito User Pool** | 이메일 회원가입·로그인 (관리형 로그인 화면, 한국어) | 비밀번호를 직접 다루지 않음. Essentials 요금제 월 활성 사용자 1만 명까지 무료 |
 | **SSM Parameter Store** | Gemini 키(SecureString), 모델명 | 표준 파라미터 무료, KMS 암호화. Secrets Manager는 유료라 제외 |
 | **CloudWatch Logs** | 구조화 로그 | 로그 그룹을 직접 만들어 보존 14일 강제 (기본값은 영구 보관) |
 | **AWS Budgets** | 월 $1 / $5 초과 예상 시 메일 | 과금 사고 조기 발견 |
@@ -110,7 +117,15 @@ flowchart LR
 - CDK bootstrap의 CloudFormation 실행 역할은 기본 `AdministratorAccess`다. `--cloudformation-execution-policies`로 범위를 좁힐 수 있다.
 - 버킷 자동 삭제용 CDK 내장 Lambda는 로그 보존 기간을 지정할 수 없다(배포·삭제 때만 실행되어 로그는 거의 없음).
 - 기사가 빨리 밀리는 일부 피드(약 1시간 안에 30건 이상)는 1시간 수집에서도 일부를 놓칠 수 있다.
-- 읽음·북마크는 기기별(localStorage)이다 → 2차: Cognito 로그인 + DynamoDB 동기화.
+- 동기화는 "마지막에 저장한 쪽이 이긴다" 방식이다. 두 기기에서 같은 기사의 메모를 동시에 고치면 나중에 저장한 메모만 남는다.
+
+**11. 계정별 읽음·북마크 (Cognito + DynamoDB)**
+- 로그인 화면은 **Cognito 관리형 로그인**을 쓴다. 페이지는 비밀번호를 받지 않고, Authorization Code + **PKCE**로 토큰만 받는다(클라이언트 시크릿 없음).
+- 동기화 API는 **API Gateway JWT Authorizer**가 토큰(서명·만료·발급 클라이언트)을 검증한다. Lambda는 검증된 토큰의 `sub`만 키로 쓰므로 **다른 사람의 기록은 읽거나 쓸 수 없다.**
+- 테이블 `UserState`: PK `userId`(= `sub`), SK `read#기사id` / `bm#기사id`. 사용자 한 명의 기록을 Query 한 번으로 가져온다. 읽음은 TTL 180일로 자동 삭제, 북마크는 기사 사본(허용한 필드만, 크기 제한)과 메모를 함께 저장해 7일이 지나도 볼 수 있다.
+- 프론트는 **바로 화면에 반영하고, 변경을 대기열에 쌓았다가 묶어서 보낸다.** 같은 기사를 여러 번 눌러도 마지막 상태 1건만 보낸다. 실패하거나 오프라인이면 브라우저에 보관했다가 다시 보낸다.
+- 로그인하지 않으면 예전처럼 브라우저(localStorage)에만 저장한다. 처음 로그인할 때 그동안 쌓인 기록을 계정으로 옮길지 묻는다. 로그아웃하면 이 기기의 계정 기록 사본을 지운다(공용 PC 대비).
+- 사이트 전체의 Basic 인증(CloudFront Function)은 그대로 둔다. 사이트에 들어온 사람만 로그인 화면으로 갈 수 있다.
 
 ---
 
@@ -124,6 +139,7 @@ flowchart LR
 - [x] 저장소에 장기 키·비밀값 없음 (Gemini 키는 SSM, 예산 이메일은 GitHub Secret)
 - [x] S3 퍼블릭 접근 차단 + SSL 강제 + 암호화, CloudFront 보안 헤더 정책
 - [x] 챗봇: 스로틀, CORS 제한, Origin 확인, 입력 길이 제한, 일일 상한, 질문 내용은 로그에 남기지 않음
+- [x] 계정 기록: JWT 인증 + 사용자별 키, 요청 크기·변경 수 제한, 기사 id·메모 내용은 로그에 남기지 않음. user_state Lambda는 `UserState`의 `Query`/`BatchWriteItem`만
 - [x] 프론트는 모든 외부 텍스트를 `textContent`로 렌더링 (XSS 방지), 링크는 http(s)만 허용
 - [x] 월 예산 알림 $1 / $5
 
@@ -134,10 +150,10 @@ flowchart LR
 ```
 config/      feeds.yaml · taxonomy.yaml(업종/주제) · companies.yaml(기업 사전)   ← 직접 수정
 collector/   순수 모듈: fetch(병렬) · parse(날짜/HTML/요약) · classify · pipeline · snapshot
-lambdas/     collector_handler.py · chat/handler.py · chat/llm/{base,gemini}.py
+lambdas/     collector_handler.py · chat/handler.py · chat/llm/{base,gemini}.py · user_state/handler.py
 scripts/     run_local.py(로컬 수집+리포트) · check_feeds.py(RSS 검증)
-tests/       pytest (날짜 형식, 분류, 중복 제거, 챗봇 가드레일)
-frontend/    index.html · app.js · chat.js · styles.css (빌드 없는 바닐라 JS)
+tests/       pytest (날짜 형식, 분류, 중복 제거, 챗봇 가드레일, 계정 기록 저장)
+frontend/    index.html · app.js · chat.js · auth.js(로그인) · userdata.js(읽음·북마크 저장·동기화) · styles.css (빌드 없는 바닐라 JS)
 infra/       CDK 앱: DashboardStack, GithubOidcStack
 .github/workflows/deploy.yml   test → cdk diff → cdk deploy (OIDC)
 ```
@@ -180,6 +196,11 @@ npx cdk deploy AiNewsDashboard
 aws lambda invoke --function-name <CollectorFunctionName 출력값> --profile ai-news out.json
 ```
 
+**로그인**: 배포하면 화면 오른쪽 위에 "로그인" 버튼이 생긴다. 처음 쓰는 사람은 로그인 화면에서 회원가입(이메일 인증 코드)을 하면 된다.
+- 회원가입을 막고 직접 만든 계정만 쓰려면 `cdk.json`의 context에 `"allowSignUp": false`를 넣고 배포한 뒤, Cognito 콘솔에서 사용자를 만든다.
+- Cognito 기본 메일은 하루 50통까지라 개인용으로는 충분하다.
+- 로컬 미리보기(`http.server`)에는 `config.json`이 없어 로그인 버튼이 숨겨지고 브라우저 저장만 쓴다.
+
 **모델 변경** (재배포 없이): Parameter Store의 `/ai-news/gemini-model` 값을 바꾸면 최대 10분 뒤 반영된다. 기본값은 `cdk.json`의 `geminiModel`.
 
 **다른 LLM으로 교체**: `lambdas/chat/llm/`에 `LLMClient`를 구현한 클래스(예: Bedrock)를 추가하고 `get_client()`에 분기를 넣은 뒤, chat Lambda의 `LLM_PROVIDER` 환경변수를 바꾼다.
@@ -213,7 +234,7 @@ $env:AWS_PROFILE = "ai-news"
 npx cdk destroy --all
 ```
 
-- S3 버킷(내용 포함), DynamoDB 테이블, Lambda, CloudFront, API, 로그 그룹, 예산, OIDC 역할이 모두 삭제된다. CloudFront 비활성화 때문에 10~15분쯤 걸린다.
+- S3 버킷(내용 포함), DynamoDB 테이블, Cognito 사용자 풀(계정 포함), Lambda, CloudFront, API, 로그 그룹, 예산, OIDC 역할이 모두 삭제된다. CloudFront 비활성화 때문에 10~15분쯤 걸린다.
 - 그 밖에 수동으로 지울 것
   - Parameter Store의 `/ai-news/gemini-api-key`
   - (선택) CDK bootstrap 스택: CloudFormation 콘솔에서 `CDKToolkit` 삭제 → 남은 `cdk-hnb659fds-assets-…` S3 버킷 비우고 삭제
@@ -223,7 +244,6 @@ npx cdk destroy --all
 
 ## 2차 과제 (제안)
 
-- **기기 간 동기화**: Cognito User Pool(이메일 로그인) + HTTP API JWT Authorizer + DynamoDB `UserState`(PK `userId`, SK `read#id` / `bm#id`). localStorage 데이터를 첫 로그인 때 업로드.
 - 피드 실패 연속 N회 시 알림 (CloudWatch Logs metric filter → SNS 메일)
 - 주간 다이제스트: 주제별 Top 기사 요약 메일
 
