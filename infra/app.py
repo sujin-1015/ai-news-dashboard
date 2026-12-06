@@ -32,6 +32,7 @@ def build_lambda_assets() -> dict[str, Path]:
     collector: collector 패키지 + 핸들러 + 설정(YAML→JSON) + 본문 추출 라이브러리(trafilatura)
                → Lambda와 같은 arm64·Python 3.13용 휠을 pip로 받아 넣는다 (컴파일·Docker 불필요)
     chat:      chat 핸들러 + llm 패키지 (외부 의존성 없음, 복사만)
+    userstate: 읽음·북마크 동기화 핸들러 (외부 의존성 없음, 복사만)
     """
     if BUILD.exists():
         shutil.rmtree(BUILD)
@@ -49,7 +50,9 @@ def build_lambda_assets() -> dict[str, Path]:
     )
     chat = BUILD / "chat"
     shutil.copytree(ROOT / "lambdas" / "chat", chat, ignore=ignore)
-    return {"collector": col, "chat": chat}
+    state = BUILD / "userstate"
+    shutil.copytree(ROOT / "lambdas" / "user_state", state, ignore=ignore)
+    return {"collector": col, "chat": chat, "userstate": state}
 
 
 app = cdk.App()

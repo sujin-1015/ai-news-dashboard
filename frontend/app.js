@@ -1,7 +1,9 @@
 // AI 뉴스 대시보드 — 빌드 없는 바닐라 JS
 // 데이터: data/articles.json (수집 Lambda가 매시간 갱신)
-// 읽음/북마크/메모: localStorage (기기별 저장, 2차에서 Cognito+DynamoDB 동기화 예정)
+// 읽음/북마크/메모: 로그인하면 계정(DynamoDB)에, 안 하면 이 브라우저(localStorage)에 저장 (userdata.js)
 import { initChat, setChatArticle } from "./chat.js";
+import * as auth from "./auth.js";
+import { readSet, bookmarks, setRead, putBookmark, removeBookmark, initUserData, clearAccountCache, signedIn } from "./userdata.js";
 
 const $ = (s) => document.querySelector(s);
 const PAGE = 40;
@@ -12,14 +14,6 @@ const store = {
   get(k, d) { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } },
   set(k, v) { localStorage.setItem(k, JSON.stringify(v)); },
 };
-const readSet = new Set(store.get("read", []));
-const bookmarks = store.get("bookmarks", {}); // id → { memo, savedAt, article }
-function saveRead() {
-  // 오래된 항목이 무한히 쌓이지 않게 최근 5000개만
-  const arr = [...readSet].slice(-5000);
-  store.set("read", arr);
-}
-const saveBookmarks = () => store.set("bookmarks", bookmarks);
 
 // ── 상태 ────────────────────────────────────────────────
 let all = [];
@@ -211,7 +205,7 @@ function card(a, others = groupOf.get(a.id) || []) {
   const bm = bookmarks[a.id];
   const li = el("li", { class: `card${isRead ? " read" : ""}`, dataset: { id: a.id } });
   const markRead = () => {
-    if (!readSet.has(a.id)) { readSet.add(a.id); saveRead(); }
+    setRead(a.id);
     li.classList.add("read");
     setChatArticle(a);
   };
@@ -232,7 +226,7 @@ function card(a, others = groupOf.get(a.id) || []) {
     ),
     el("h2", {}, el("a", { href: safeUrl(a.link), target: "_blank", rel: "noopener noreferrer", onclick: markRead, onauxclick: markRead }, a.title)),
     displaySummary(a.summary) ? el("p", { class: "summary" }, displaySummary(a.summary)) : null,
-    relatedBox(others, (o) => { if (!readSet.has(o.id)) { readSet.add(o.id); saveRead(); } }),
+    relatedBox(others, (o) => setRead(o.id)),
     bm?.memo ? el("div", { class: "memo" }, bm.memo) : null,
     whyBox,
     el("div", { class: "card-foot" },
@@ -243,7 +237,7 @@ function card(a, others = groupOf.get(a.id) || []) {
       el("div", { class: "actions" },
         act(`bm${bm ? " on" : ""}`, bm ? "북마크 해제" : "북마크", "bookmark", () => toggleBookmark(a), { "aria-pressed": String(!!bm) }),
         act("", "메모", "memo", () => editMemo(a)),
-        act("", "읽음 전환", "read", () => { readSet.has(a.id) ? readSet.delete(a.id) : readSet.add(a.id); saveRead(); li.classList.toggle("read"); }),
+        act("", "읽음 전환", "read", () => { setRead(a.id, !readSet.has(a.id)); li.classList.toggle("read", readSet.has(a.id)); }),
         act("", "분류 근거", "why", () => { whyBox.hidden = !whyBox.hidden; }),
         act("ask", "이 기사 AI에게 묻기", "chat", () => { setChatArticle(a, true); }, {}, "AI에게 묻기"),
       ),
@@ -347,9 +341,8 @@ function rerenderCard(id) {
 }
 
 function toggleBookmark(a) {
-  if (bookmarks[a.id]) delete bookmarks[a.id];
-  else bookmarks[a.id] = { memo: "", savedAt: new Date().toISOString(), article: a };
-  saveBookmarks();
+  if (bookmarks[a.id]) removeBookmark(a.id);
+  else putBookmark(a.id, { memo: "", savedAt: new Date().toISOString(), article: a });
   state.bookmarkOnly ? apply() : rerenderCard(a.id);
 }
 
@@ -357,11 +350,11 @@ function editMemo(a) {
   const dlg = $("#memoDialog");
   $("#memoTitle").textContent = a.title;
   $("#memoText").value = bookmarks[a.id]?.memo || "";
+  $("#memoText").placeholder = signedIn() ? "메모 (내 계정에 저장됩니다)" : "메모 (이 브라우저에만 저장됩니다. 로그인하면 계정에 저장)";
   dlg.onclose = () => {
     if (dlg.returnValue !== "save") return;
     const memo = $("#memoText").value.trim();
-    bookmarks[a.id] = { savedAt: new Date().toISOString(), ...bookmarks[a.id], memo, article: a }; // 메모하면 자동 저장
-    saveBookmarks();
+    putBookmark(a.id, { savedAt: new Date().toISOString(), ...bookmarks[a.id], memo, article: a }); // 메모하면 자동 저장
     rerenderCard(a.id);
   };
   dlg.showModal();
@@ -403,7 +396,7 @@ function bindControls() {
   };
   $("#markAllBtn").onclick = () => {
     if (!confirm(`보이는 ${filtered.length}건을 모두 읽음으로 표시할까요?`)) return;
-    filtered.forEach((a) => readSet.add(a.id)); saveRead(); apply();
+    setRead(filtered.map((a) => a.id)); apply();
   };
   $("#themeBtn").onclick = () => {
     const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
@@ -424,11 +417,51 @@ function bindControls() {
     .observe($("#sentinel"));
 }
 
+// ── 계정 ────────────────────────────────────────────────
+const SYNC_TEXT = {
+  loading: "계정 기록을 불러오는 중…",
+  saving: "계정에 저장 중…",
+  saved: "읽음·북마크가 계정에 저장됩니다",
+  error: "계정에 저장하지 못했어요. 이 브라우저에 보관했다가 다시 시도합니다",
+  signed_out: "로그인이 만료됐어요. 다시 로그인하면 이어서 저장됩니다",
+};
+function renderAccount(user, status = "") {
+  const btn = $("#accountBtn");
+  btn.hidden = !auth.enabled();
+  if (!auth.enabled()) return;
+  btn.dataset.state = user ? status || "saved" : "out";
+  $("#accountLabel").textContent = user ? (user.email.split("@")[0] || "내 계정") : "로그인";
+  btn.title = user
+    ? `${user.email}
+${SYNC_TEXT[status] || SYNC_TEXT.saved}
+(누르면 로그아웃)`
+    : "로그인하면 읽음·북마크·메모가 계정에 저장되어 다른 기기에서도 이어서 볼 수 있어요";
+  btn.setAttribute("aria-label", user ? `${user.email} 로그아웃` : "로그인");
+  btn.onclick = () => {
+    if (!user) { auth.login(); return; }
+    if (status === "signed_out") { auth.login(); return; }
+    if (!confirm(`${user.email} 계정에서 로그아웃할까요?
+이 기기에 남은 계정 기록은 지웁니다 (계정에는 그대로 있어요).`)) return;
+    clearAccountCache();
+    auth.logout();
+  };
+}
+
 // ── 시작 ────────────────────────────────────────────────
+let loaded = false;
 async function main() {
   bindControls();
   const config = await fetch("config.json", { cache: "no-store" }).then((r) => (r.ok ? r.json() : {})).catch(() => ({}));
   initChat(config);
+  const user = await auth.initAuth(config.auth);
+  renderAccount(user);
+  // 계정 기록은 기사 목록과 함께 불러온다. 서버 응답이 늦게 오면 그때 다시 그린다.
+  initUserData({
+    stateApiUrl: config.stateApiUrl,
+    user,
+    onChange: () => { if (loaded) apply(); },
+    onStatus: (st) => renderAccount(user, st),
+  });
   try {
     const res = await fetch("data/articles.json", { cache: "no-cache" });
     if (!res.ok) throw new Error(res.status);
@@ -451,6 +484,7 @@ async function main() {
   const companyCounts = countBy((a) => a.companies);
   $("#companyList").replaceChildren(...companyCounts.map(([v, n]) => el("option", { value: v }, `${n}건`)));
   syncControls();
+  loaded = true;
   apply();
 }
 main();
